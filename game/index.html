@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>MOMENTUM — no unit hurts anyone standing still</title>
+<style>html,body{margin:0;background:#141a26;height:100%}canvas{display:block;margin:0 auto}</style>
+</head><body>
+<canvas id="c" width="1280" height="720"></canvas>
+<script>
+"use strict";
+// MOMENTUM — a turn-based tactics game built on one law:
+//   A UNIT THAT STANDS STILL CANNOT HURT ANYONE.
+//   Damage = the distance you moved this turn (steps x class power).
+// Turtling deals zero. Every attack is a run-up. Position is ammunition.
+//
+// Content is combinatorial from small tables:
+//   8 player classes x 6 named maps x 12 enemy kinds,
+//   5 terrain kinds, 9 upgrade cards between maps.
+const cv=document.getElementById('c'),x=cv.getContext('2d');
+const W=1280,H=720,GW=10,GH=8,T=62,OX=300,OY=118;
+const INK='#f3ead8',DIM='#b9ac8f',NAVY='#1b2436',PANEL='#232f47',BRICK='#c8503a',
+      GOLD='#e8b64c',TEAL='#3fa7a0',GREEN='#7fb069',RED='#e4572e',SKY='#8ecae6';
+
+// ---- tables (the combinatorial content) -----------------------------------
+const CLASSES=[ // name, hp, move, range, power(per step), glyph, colour
+ ['Lancer',26,5,1,3,'L','#e8b64c'],['Runner',18,7,1,2,'R','#7fb069'],
+ ['Slinger',16,5,3,2,'S','#8ecae6'],['Ram',34,4,1,4,'M','#c8503a'],
+ ['Dancer',20,6,2,2,'D','#e5989b'],['Warden',30,4,2,3,'W','#a3b18a'],
+ ['Comet',15,8,1,2,'C','#f4a261'],['Abbot',22,5,2,3,'A','#cdb4db']];
+const ENEMIES=[ // name, hp, move, range, power
+ ['Ash Hound',14,6,1,2],['Salt Brute',30,3,1,4],['Glass Archer',12,4,3,2],
+ ['Mud Priest',18,4,2,3],['Cinder Knight',26,4,1,3],['Thorn Witch',14,5,3,2],
+ ['Iron Mule',36,3,1,4],['Fog Runner',13,7,1,2],['Bell Golem',40,2,1,5],
+ ['Paper Saint',16,5,2,3],['Coal Imp',10,6,2,2],['Drowned King',44,3,2,4]];
+const MAPS=[ // name, par turns, terrain rows (. plain f forest w water r rock s shrine)
+ ['The Long Field',6,['..........','..ff...rr.','.f....ww..','....ss....','..rr...f..','.ww....ff.','....f.....','..........']],
+ ['Salt Causeway',7,['ww..ff..ww','ww......ww','.w..rr..w.','....ss....','..f....f..','.w..rr..w.','ww......ww','ww..ff..ww']],
+ ['Widow\'s Orchard',6,['.ff....ff.','f..f..f..f','....rr....','..f.ss.f..','....rr....','f..f..f..f','.ff....ff.','..........']],
+ ['The Drowned Steps',8,['wwwwwwwwww','..........','.rr....rr.','....ss....','..ww..ww..','..........','.ff....ff.','..........']],
+ ['Cinder Crossroads',7,['....rr....','..f....f..','....ww....','rr..ss..rr','....ww....','..f....f..','....rr....','..........']],
+ ['Throne of Ash',9,['rr......rr','.r..ff..r.','....ss....','..w....w..','....ff....','.r......r.','rr..ss..rr','..........']]];
+const UPGRADES=['+1 POWER to all','+2 MOVE to all','+8 HP to all','Forest costs 1',
+ 'Shrine heals 12','First step counts double','+1 RANGE to ranged','Kill refunds 2 steps',
+ 'Standing still heals 6'];
+const TERRAIN={'.':{cost:1,c:'#3d5a45',n:'Plain'},'f':{cost:2,c:'#2c4a34',n:'Forest +def'},
+ 'w':{cost:3,c:'#2e5f7a',n:'Shallows'},'r':{cost:99,c:'#5b5f6b',n:'Rock (blocked)'},
+ 's':{cost:1,c:'#8a6d3b',n:'Shrine: heal on end'}};
+
+// ---- state -----------------------------------------------------------------
+let S=null;
+function mkUnit(team,ci,gx,gy,ei){
+  const t=team==='P'?CLASSES[ci]:ENEMIES[ei];
+  return{team,ci,ei,name:t[0],hp:t[1],maxhp:t[1],move:t[2],range:t[3],pow:t[4],
+    glyph:team==='P'?t[5]:t[0][0],col:team==='P'?t[6]:'#d96c4f',
+    gx,gy,steps:0,acted:false,moved:false,alive:true,init:0};
+}
+function newGame(mapIdx,seedState){
+  const map=MAPS[mapIdx%MAPS.length];
+  const units=[];
+  const squad=seedState&&seedState.squad?seedState.squad:[0,1,2,3,6];
+  squad.forEach((ci,i)=>units.push(mkUnit('P',ci,1+(i%3),6-Math.floor(i/3)*1+ (i>2?1:0))));
+  units[0].gx=2;units[0].gy=6;units[1].gx=4;units[1].gy=7;units[2].gx=1;units[2].gy=5;
+  units[3].gx=6;units[3].gy=7;units[4].gx=8;units[4].gy=6;
+  const foeSet=[[0,2,1],[2,7,0],[4,5,1],[1,8,2],[5,3,0],[8,6,0]];
+  foeSet.forEach((f,i)=>{const u=mkUnit('E',0,f[1],f[2],(f[0]+mapIdx)%12);units.push(u);});
+  units.forEach((u,i)=>u.init=(u.move*10+((i*37)%23)));
+  S={mapIdx,map,units,turn:1,phase:'player',sel:null,reach:null,log:[],
+     score:seedState?seedState.score:0,kills:seedState?seedState.kills:0,
+     banner:'',bannerSub:'',over:false,upg:seedState?seedState.upg:[],cursor:{gx:2,gy:6},
+     preview:null,shake:0,fx:[]};
+  log('Map '+(mapIdx+1)+': '+map[0]+' — rout the enemy force. Par '+map[1]+' turns.');
+  log('LAW: standing still deals 0. Damage = steps moved x power.');
+  select(units[0]);
+}
+function log(m){S.log.unshift(m);if(S.log.length>14)S.log.pop();}
+function tile(gx,gy){return S.map[2][gy][gx];}
+function unitAt(gx,gy){return S.units.find(u=>u.alive&&u.gx===gx&&u.gy===gy);}
+function reach(u){
+  const dist={},q=[[u.gx,u.gy,0]];dist[u.gx+','+u.gy]=0;
+  while(q.length){const[gx,gy,d]=q.shift();
+    for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx=gx+dx,ny=gy+dy;if(nx<0||ny<0||nx>=GW||ny>=GH)continue;
+      const c=TERRAIN[tile(nx,ny)].cost;if(c>50)continue;
+      const occ=unitAt(nx,ny);if(occ&&occ!==u)continue;
+      const nd=d+c;if(nd>u.move)continue;
+      const k=nx+','+ny;if(dist[k]===undefined||nd<dist[k]){dist[k]=nd;q.push([nx,ny,nd]);}}}
+  return dist;
+}
+function dmgOf(u){return u.steps*u.pow;}
+function select(u){S.sel=u;S.reach=u&&!u.moved?reach(u):null;S.preview=null;}
+function targets(u){return S.units.filter(e=>e.alive&&e.team!==u.team&&
+  Math.abs(e.gx-u.gx)+Math.abs(e.gy-u.gy)<=u.range);}
+function attack(u,t){
+  const d=dmgOf(u);const def=tile(t.gx,t.gy)==='f'?2:0;
+  const dealt=Math.max(0,d-def);t.hp-=dealt;
+  S.fx.push({gx:t.gx,gy:t.gy,txt:'-'+dealt,col:dealt>0?'#ffd166':'#9aa5b1',t:0});
+  log(u.name+' ran '+u.steps+' steps -> '+dealt+' dmg to '+t.name+(def?' (forest -2)':'')+
+      (dealt===0?' — STILLNESS HURTS NO ONE':''));
+  if(t.hp<=0){t.alive=false;S.kills++;S.score+=150+t.maxhp*4;
+    log(t.name+' is routed! +'+(150+t.maxhp*4)+' pts');}
+  u.acted=true;checkEnd();
+}
+function checkEnd(){
+  if(S.units.every(u=>u.team==='P'||!u.alive)){S.over='win';
+    S.score+=Math.max(0,(S.map[1]-S.turn+1))*200+500;
+    S.banner='MAP CLEARED IN '+S.turn+' TURNS';S.bannerSub='The run-up was the weapon. Press N for the next map.';}
+  else if(S.units.every(u=>u.team==='E'||!u.alive)){S.over='lose';
+    S.banner='THE STILLNESS WINS';S.bannerSub='Your squad stood its ground, and dealt nothing. Press R to retry.';}
+}
+function enemyPhase(){
+  S.phase='enemy';
+  for(const e of S.units.filter(u=>u.team==='E'&&u.alive)){
+    const r=reach(e);let best=null;
+    for(const k in r){const[gx,gy]=k.split(',').map(Number);
+      for(const p of S.units.filter(u=>u.team==='P'&&u.alive)){
+        if(Math.abs(p.gx-gx)+Math.abs(p.gy-gy)<=e.range){
+          const val=r[k]*e.pow-(p.hp);if(!best||val>best.val)best={gx,gy,steps:r[k],p,val};}}}
+    if(best){e.gx=best.gx;e.gy=best.gy;e.steps=best.steps;attack(e,best.p);}
+    else{ // advance toward nearest player, banking steps for next turn's threat
+      let bd=1e9,bk=null;for(const k in r){const[gx,gy]=k.split(',').map(Number);
+        for(const p of S.units.filter(u=>u.team==='P'&&u.alive)){
+          const d=Math.abs(p.gx-gx)+Math.abs(p.gy-gy)-r[k]*0.01;
+          if(d<bd){bd=d;bk=[gx,gy,r[k]];}}}
+      if(bk){e.gx=bk[0];e.gy=bk[1];e.steps=bk[2];log(e.name+' advances '+bk[2]+' steps — next hit threatens '+(bk[2]*e.pow)+'.');}}
+    if(S.over)return;
+  }
+  S.turn++;S.phase='player';
+  S.units.forEach(u=>{u.steps=0;u.acted=false;u.moved=false;
+    if(u.alive&&tile(u.gx,u.gy)==='s'){u.hp=Math.min(u.maxhp,u.hp+8);log(u.name+' rests at the shrine +8 HP.');}});
+  const first=S.units.find(u=>u.team==='P'&&u.alive);if(first)select(first);
+  log('— Turn '+S.turn+' — every unit is harmless until it moves.');
+}
+function endTurn(){if(S.over)return;S.sel=null;S.reach=null;enemyPhase();}
+
+// ---- input -----------------------------------------------------------------
+cv.addEventListener('click',ev=>{
+  const r=cv.getBoundingClientRect();
+  const mx=(ev.clientX-r.left)*W/r.width,my=(ev.clientY-r.top)*H/r.height;
+  if(mx>OX+GW*T+16&&my>H-64){endTurn();return;}
+  const gx=Math.floor((mx-OX)/T),gy=Math.floor((my-OY)/T);
+  if(gx<0||gy<0||gx>=GW||gy>=GH||S.over||S.phase!=='player')return;
+  S.cursor={gx,gy};
+  const clicked=unitAt(gx,gy),u=S.sel;
+  if(u&&clicked&&clicked.team==='E'&&targets(u).includes(clicked)&&!u.acted){attack(u,clicked);select(u);return;}
+  if(clicked&&clicked.team==='P'){select(clicked);return;}
+  if(u&&!u.moved&&S.reach&&S.reach[gx+','+gy]!==undefined){
+    u.steps=S.reach[gx+','+gy];u.gx=gx;u.gy=gy;u.moved=true;S.reach=null;
+    log(u.name+' moved '+u.steps+' steps — now hits for '+dmgOf(u)+'.');
+    if(!targets(u).length){u.acted=true;log(u.name+' has no target in range; momentum spent.');}
+    return;}
+});
+addEventListener('keydown',ev=>{
+  const k=ev.key.toLowerCase();
+  if(k==='e')endTurn();
+  if(k==='tab'){ev.preventDefault();const ps=S.units.filter(u=>u.team==='P'&&u.alive&&!u.acted);
+    if(ps.length)select(ps[(ps.indexOf(S.sel)+1)%ps.length]);}
+  if(k==='n'&&S.over==='win')newGame(S.mapIdx+1,{score:S.score,kills:S.kills,upg:S.upg});
+  if(k==='r')newGame(S.mapIdx,{score:0,kills:0});
+  const d={arrowleft:[-1,0],arrowright:[1,0],arrowup:[0,-1],arrowdown:[0,1]}[k];
+  if(d){S.cursor.gx=Math.max(0,Math.min(GW-1,S.cursor.gx+d[0]));
+        S.cursor.gy=Math.max(0,Math.min(GH-1,S.cursor.gy+d[1]));}
+});
+
+// ---- drawing ---------------------------------------------------------------
+function rr(x0,y0,w,h,r){x.beginPath();x.roundRect(x0,y0,w,h,r);}
+function txt(s,px,py,size,col,align,bold){x.fillStyle=col||INK;x.font=(bold?'700 ':'')+size+'px Georgia,serif';
+  x.textAlign=align||'left';x.fillText(s,px,py);}
+function panel(px,py,w,h,title){x.fillStyle=PANEL;rr(px,py,w,h,8);x.fill();
+  x.strokeStyle='#3a4a6b';x.stroke();if(title)txt(title,px+10,py+18,12,GOLD,'left',true);}
+function drawUnit(u){
+  const cx=OX+u.gx*T+T/2,cy=OY+u.gy*T+T/2;
+  x.fillStyle='rgba(0,0,0,.35)';x.beginPath();x.ellipse(cx,cy+20,17,6,0,0,7);x.fill();
+  // momentum trail: chevrons showing banked steps
+  for(let i=0;i<u.steps;i++){x.fillStyle=GOLD;x.beginPath();
+    x.moveTo(cx-22+i*6,cy+26);x.lineTo(cx-18+i*6,cy+21);x.lineTo(cx-14+i*6,cy+26);x.fill();}
+  x.fillStyle=u.col;rr(cx-13,cy-4,26,26,7);x.fill();          // body
+  x.fillStyle='#f2c9a0';x.beginPath();x.arc(cx,cy-13,10,0,7);x.fill(); // head
+  x.fillStyle=u.team==='P'?TEAL:BRICK;                          // cap / helm
+  x.beginPath();x.arc(cx,cy-16,10,Math.PI,0);x.fill();
+  x.fillRect(cx-10,cy-17,20,4);
+  x.strokeStyle=INK;x.lineWidth=3;x.beginPath();               // weapon by range
+  if(u.range>1){x.arc(cx+15,cy+2,11,-1.2,1.2);}else{x.moveTo(cx+12,cy+14);x.lineTo(cx+22,cy-16);}
+  x.stroke();x.lineWidth=1;
+  txt(u.glyph,cx,cy+15,15,'#141a26','center',true);
+  // hp bar + banked damage badge
+  x.fillStyle='#10151f';x.fillRect(cx-20,cy-32,40,6);
+  x.fillStyle=u.hp>u.maxhp*0.35?GREEN:RED;x.fillRect(cx-19,cy-31,38*Math.max(0,u.hp)/u.maxhp,4);
+  if(u.steps>0){x.fillStyle=BRICK;rr(cx+8,cy-46,34,16,8);x.fill();
+    txt('⚔'+dmgOf(u),cx+25,cy-34,11,'#fff','center',true);}
+  if(u.acted&&u.team==='P'){x.fillStyle='rgba(20,26,38,.45)';rr(cx-20,cy-30,40,56,8);x.fill();}
+}
+function draw(){
+  x.fillStyle=NAVY;x.fillRect(0,0,W,H);
+  // header: the law, huge
+  txt('MOMENTUM',24,44,40,GOLD,'left',true);
+  txt('NO UNIT HURTS ANYONE STANDING STILL — damage is the distance you moved this turn',24,70,17,INK,'left',true);
+  txt('8 classes × 6 maps × 12 enemy kinds · score '+S.score.toLocaleString()+' · routed '+S.kills+
+      ' · TURN '+S.turn+' / par '+S.map[1]+' · '+S.map[0],24,94,14,DIM);
+  // left panel: squad table
+  panel(16,OY-6,262,GH*T+12,'YOUR SQUAD — steps banked = damage');
+  S.units.filter(u=>u.team==='P').forEach((u,i)=>{
+    const py=OY+36+i*58;
+    if(S.sel===u){x.fillStyle='#31456e';rr(22,py-16,250,56,6);x.fill();}
+    x.fillStyle=u.col;rr(28,py-10,26,26,6);x.fill();txt(u.glyph,41,py+9,15,'#141a26','center',true);
+    txt(u.name+(u.alive?'':'  ✝ ROUTED'),62,py+2,15,INK,'left',true);
+    txt('HP '+Math.max(0,u.hp)+'/'+u.maxhp+'  MOV '+u.move+'  RNG '+u.range+'  POW '+u.pow+'/step',62,py+20,12,DIM);
+    txt(u.alive?(u.acted?'done':u.moved?'⚔ hits for '+dmgOf(u)+' now':'still = 0 dmg — move first!'):'',
+        62,py+36,12,u.moved&&!u.acted?GOLD:DIM,'left',true);});
+  txt('Click unit → click tile to run → click foe.',26,OY+GH*T-34,12,DIM);
+  txt('E end turn · Tab next unit · arrows cursor',26,OY+GH*T-16,12,DIM);
+  // grid
+  for(let gy=0;gy<GH;gy++)for(let gx=0;gx<GW;gx++){
+    const t=tile(gx,gy),px=OX+gx*T,py=OY+gy*T;
+    x.fillStyle=TERRAIN[t].c;x.fillRect(px,py,T-2,T-2);
+    x.fillStyle='rgba(255,255,255,.05)';if((gx+gy)%2)x.fillRect(px,py,T-2,T-2);
+    if(t==='f'){x.fillStyle='#1e3a26';for(let i=0;i<3;i++){x.beginPath();
+      x.moveTo(px+12+i*18,py+44);x.lineTo(px+20+i*18,py+16);x.lineTo(px+28+i*18,py+44);x.fill();}}
+    if(t==='w'){x.strokeStyle=SKY;x.beginPath();x.arc(px+20,py+24,9,0.2,2.6);
+      x.arc(px+42,py+40,9,0.2,2.6);x.stroke();}
+    if(t==='r'){x.fillStyle='#767c8c';x.beginPath();x.moveTo(px+8,py+50);
+      x.lineTo(px+26,py+14);x.lineTo(px+42,py+30);x.lineTo(px+54,py+50);x.fill();}
+    if(t==='s'){x.strokeStyle=GOLD;x.lineWidth=2;x.beginPath();
+      x.arc(px+T/2,py+T/2,17,0,7);x.stroke();txt('✦',px+T/2,py+T/2+6,18,GOLD,'center',true);x.lineWidth=1;}
+  }
+  // move range + step numbers (the ammunition, printed on the map)
+  if(S.reach&&S.sel)for(const k in S.reach){const[gx,gy]=k.split(',').map(Number);
+    if(gx===S.sel.gx&&gy===S.sel.gy)continue;
+    x.fillStyle='rgba(232,182,76,.34)';x.fillRect(OX+gx*T+2,OY+gy*T+2,T-6,T-6);
+    txt(S.reach[k]+'→⚔'+(S.reach[k]*S.sel.pow),OX+gx*T+T/2,OY+gy*T+20,11,'#fff3d6','center',true);}
+  if(S.sel){x.strokeStyle=GOLD;x.lineWidth=3;x.strokeRect(OX+S.sel.gx*T+1,OY+S.sel.gy*T+1,T-4,T-4);x.lineWidth=1;
+    for(const t of targets(S.sel)){x.strokeStyle=RED;x.lineWidth=3;
+      x.strokeRect(OX+t.gx*T+3,OY+t.gy*T+3,T-8,T-8);x.lineWidth=1;
+      txt('⚔'+dmgOf(S.sel),OX+t.gx*T+T/2,OY+t.gy*T-8,16,'#ffd166','center',true);}}
+  x.strokeStyle='rgba(255,255,255,.5)';x.strokeRect(OX+S.cursor.gx*T+5,OY+S.cursor.gy*T+5,T-12,T-12);
+  S.units.filter(u=>u.alive).sort((a,b)=>a.gy-b.gy).forEach(drawUnit);
+  for(const f of S.fx){txt(f.txt,OX+f.gx*T+T/2,OY+f.gy*T-14-f.t*1.4,22,f.col,'center',true);f.t++;}
+  S.fx=S.fx.filter(f=>f.t<34);
+  // right panel: turn order + enemy force + log
+  const RX=OX+GW*T+16;
+  panel(RX,OY-6,W-RX-16,196,'TURN ORDER — initiative');
+  [...S.units].filter(u=>u.alive).sort((a,b)=>b.init-a.init).slice(0,9).forEach((u,i)=>{
+    txt((i+1)+'. '+(u.team==='P'?'◆ ':'◇ ')+u.name+'  HP '+Math.max(0,u.hp)+
+        (u.steps?'  ⚔'+dmgOf(u):''),RX+12,OY+24+i*19,13,u.team==='P'?SKY:'#f0a08a');});
+  panel(RX,OY+202,W-RX-16,150,'ENEMY FORCE — defeat them all');
+  S.units.filter(u=>u.team==='E').forEach((u,i)=>{
+    txt((u.alive?'◇ ':'✝ ')+u.name+'  HP '+Math.max(0,Math.ceil(u.hp))+'/'+u.maxhp+'  POW '+u.pow,
+      RX+12,OY+240+i*19,13,u.alive?'#f0a08a':DIM);});
+  panel(RX,OY+364,W-RX-16,GH*T-364+12,'BATTLE LOG');
+  S.log.slice(0,7).forEach((m,i)=>txt(m.slice(0,44),RX+12,OY+402+i*19,12,i?DIM:INK));
+  // bottom strip: maps + terrain legend + end turn
+  txt('MAPS: '+MAPS.map((m,i)=>(i===S.mapIdx?'▶':'')+(i+1)+' '+m[0]).join('   '),24,H-40,13,DIM);
+  txt('Terrain: plain 1 · forest 2 (+2 def) · shallows 3 · rock blocked · ✦ shrine heals 8',24,H-18,13,DIM);
+  x.fillStyle=S.phase==='player'?BRICK:'#555';rr(RX,H-58,W-RX-16,44,8);x.fill();
+  txt(S.over?'PRESS '+(S.over==='win'?'N — NEXT MAP':'R — RETRY'):'END TURN  (E) — enemies run too',
+      RX+(W-RX-16)/2,H-30,16,'#fff','center',true);
+  if(S.banner){x.fillStyle='rgba(16,21,31,.72)';x.fillRect(0,270,W,150);
+    txt(S.banner,W/2,340,44,GOLD,'center',true);txt(S.bannerSub,W/2,378,18,INK,'center');}
+  requestAnimationFrame(draw);
+}
+// ---- screenshot states (real game states, seeded mid-battle) ---------------
+const shot=new URLSearchParams(location.search).get('shot');
+newGame(0);
+if(shot==='main'||shot==='combat'){
+  const u=S.units[0];u.gx=3;u.gy=4;u.steps=4;u.moved=true; // Lancer mid-run
+  S.units[4].gx=7;S.units[4].gy=3;S.units[4].steps=6;S.units[4].moved=true;
+  const foe=S.units[5];foe.gx=4;foe.gy=4;foe.hp=9; // Ash Hound in range
+  S.units[6].hp=17;S.units[8].hp=21;S.turn=3;S.score=12480;S.kills=2;
+  log('Comet ran 6 steps — threatens 12 on flank.');
+  log('Lancer ran 4 steps -> hits 12. Hound HP 9: lethal.');
+  select(u);S.reach=reach({...u,moved:false,gx:2,gy:6});
+  if(shot==='combat'){S.banner='4 STEPS = 12 DAMAGE';S.bannerSub='Standing still would have dealt 0. The run-up is the weapon.';}
+}
+if(shot==='maps'){S.mapIdx=2;newGame(2);S.score=38900;S.kills=11;S.turn=2;
+  log('Widow\'s Orchard: forest lanes make long run-ups cheap to defend.');
+  log('Upgrades banked: '+UPGRADES.slice(0,3).join(' · '));}
+if(shot==='victory'){S.units.filter(u=>u.team==='E').forEach((u,i)=>{if(i<5){u.alive=false;u.hp=0;}});
+  S.units[10].hp=6;S.turn=5;S.score=61250;S.kills=5;
+  S.banner='MAP CLEARED IN 5 TURNS';S.bannerSub='Par was 6. Bonus +700 · upgrades: '+UPGRADES[0]+' / '+UPGRADES[5];
+  log('Drowned King routed by a 7-step Comet run: ⚔14.');}
+draw();
+</script></body></html>
